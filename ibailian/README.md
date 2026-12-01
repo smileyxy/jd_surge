@@ -16,9 +16,9 @@ https://raw.githubusercontent.com/smileyxy/jd_surge/main/ibailian/ibailian_signi
 
 | 文件 | 说明 |
 | --- | --- |
-| `ibailian_signin.sgmodule` | Surge 专用模块（`http-request` 抓包 + `cron` 定时 + `panel` 面板 + `MITM`） |
+| `ibailian_signin.sgmodule` | Surge 专用模块（`http-request` 抓包 + `cron` 定时 + `panel` 面板 + `event` 补跑 + `MITM`） |
 | `ibailian_gettoken.js` | Surge 请求头抓包脚本，自动提取 `membertoken` / `devicekey` / `sm-deviceid` |
-| `ibailian_signin.js` | Surge 签到、积分任务与信息面板展示/触发脚本 |
+| `ibailian_signin.js` | Surge 签到、积分任务、信息面板与漏跑补跑脚本 |
 
 ## 模块参数说明（`#!arguments`）
 
@@ -49,6 +49,15 @@ https://raw.githubusercontent.com/smileyxy/jd_surge/main/ibailian/ibailian_signi
 
 - **自动刷新（定时/首页展示）**：**零网络请求**，仅读取本地持久化存储展示各账号凭证就绪状态（Token 已脱敏）及上次执行摘要（`IBL_LastRun`）。
 - **手动点击面板**：立即执行一轮完整的签到与积分任务，并在执行完成后直接刷新面板卡片显示本次结果与总积分（不额外弹出重复通知）。
+
+## 漏跑自动补跑说明
+
+若到达 `cron` 定时点时 Surge 未开启、被关闭或当时设备断网，后续重新启动 Surge 或恢复联网时会自动检查并补跑今日份：
+
+- **双事件触发**：同时挂载 `engine-started`（需 Surge iOS 5.22.0+，重启引擎完成时触发）与 `network-changed`（全版本 Surge 5.x 通用，网络变化/恢复联网时兜底），并通过短时并发锁防止双事件重叠执行。
+- **补跑窗口与次数限制**：仅在**当前时间已超过今日 `cron` 时间点**且**今日尚未执行过**（无论来自定时、补跑或手动点击面板，无论成功或失败）时自动补跑 1 次；触发时若处于断网状态会自动跳过且不消耗当日补跑机会。
+- **补跑失败处理**：每日最多自动尝试 1 次，若补跑失败可随时点击 Surge 信息面板手动重试。
+- **通知展示**：补跑通知标题会标注为「i百联签到+任务（补跑）」，同样遵守 `notify_mode` 通知策略。
 
 ## 致谢
 

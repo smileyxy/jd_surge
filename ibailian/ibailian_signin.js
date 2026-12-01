@@ -1,15 +1,20 @@
 /**
- * i百联 - 每日签到 + 积分任务 + 信息面板（Surge 专用版）
+ * i百联 - 每日签到 + 积分任务 + 信息面板 + 漏跑补跑（Surge 专用版）
  *
  * 功能：
  *   1. 每日签到赚积分（连续签到递增，7天档最高 5 积分）
  *   2. 自动完成所有未完成的浏览类积分任务
- *   3. 支持 Surge 模块参数（account_count / notify_mode / mode）及持久化存储兜底
+ *   3. 支持 Surge 模块参数（cron / account_count / notify_mode / mode）及持久化存储兜底
  *   4. 支持 Surge [Panel] 单面板智能交互：自动刷新仅读本地状态，手动点击立即执行签到
+ *   5. 支持 engine-started / network-changed 事件触发漏跑自动补跑（超过当日定时点且今日未执行过）
  */
 
 // Surge $httpClient 的 timeout 单位为秒，必须严格小于模块中 script 的 timeout (60s)
 const REQUEST_TIMEOUT = 8;
+const RUN_LOCK_KEY = "IBL_RunLock";
+// 并发锁 TTL（毫秒）必须大于模块脚本 timeout (60000ms)，避免脚本被杀前锁提前过期
+const RUN_LOCK_TTL = 90000;
+const DEFAULT_CRON = "0 9 * * *";
 const BASE_URL = "https://mh5.bl.com/h5_gateway";
 const DEFAULT_UA =
   "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 djAppVersion=9.20.0 iBailian";
@@ -17,6 +22,8 @@ const VALID_NOTIFY_MODES = { all: true, smart: true, error: true, off: true };
 const BASE64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 let doneCalled = false;
+let holdsRunLock = false;
+
 function finishDone(payload) {
   if (doneCalled) return;
   doneCalled = true;
@@ -84,9 +91,28 @@ function resolveNotifyMode(args) {
   return "all";
 }
 
+function resolveCronExpr(args) {
+  if (args.cron && String(args.cron).trim()) {
+    return String(args.cron).trim();
+  }
+  const saved = $persistentStore.read("IBL_Cron");
+  if (saved && String(saved).trim()) {
+    return String(saved).trim();
+  }
+  return DEFAULT_CRON;
+}
+
 function resolveMode(args) {
   if (args.mode === "panel") return "panel";
   if (typeof $input !== "undefined" && $input && $input.purpose === "panel") return "panel";
+  if (args.mode === "catchup") return "catchup";
+  if (
+    typeof $event !== "undefined" &&
+    $event &&
+    ($event.name === "engine-started" || $event.name === "network-changed")
+  ) {
+    return "catchup";
+  }
   return "cron";
 }
 
@@ -107,13 +133,13 @@ function pad2(num) {
   return num < 10 ? "0" + num : String(num);
 }
 
+function formatDate(date) {
+  return date.getFullYear() + "-" + pad2(date.getMonth() + 1) + "-" + pad2(date.getDate());
+}
+
 function formatTime(date) {
   return (
-    date.getFullYear() +
-    "-" +
-    pad2(date.getMonth() + 1) +
-    "-" +
-    pad2(date.getDate()) +
+    formatDate(date) +
     " " +
     pad2(date.getHours()) +
     ":" +
@@ -121,6 +147,168 @@ function formatTime(date) {
     ":" +
     pad2(date.getSeconds())
   );
+}
+
+// === Cron 表达式解析与今日定时点判断 ===
+function parseCronField(expr, min, max, isDow) {
+  if (typeof expr !== "string") return null;
+  const trimmed = expr.trim();
+  if (!trimmed) return null;
+
+  const effectiveMax = isDow ? 7 : max;
+  const seen = {};
+  const segments = trimmed.split(",");
+
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i].trim();
+    if (!seg) return null;
+
+    const slashParts = seg.split("/");
+    if (slashParts.length > 2) return null;
+
+    const rangePart = slashParts[0].trim();
+    let step = 1;
+    if (slashParts.length === 2) {
+      const stepStr = slashParts[1].trim();
+      if (!/^\d+$/.test(stepStr)) return null;
+      step = parseInt(stepStr, 10);
+      if (step < 1) return null;
+    }
+
+    let start;
+    let end;
+    if (rangePart === "*") {
+      start = min;
+      end = max;
+    } else if (rangePart.indexOf("-") !== -1) {
+      const dashParts = rangePart.split("-");
+      if (dashParts.length !== 2) return null;
+      const sStr = dashParts[0].trim();
+      const eStr = dashParts[1].trim();
+      if (!/^\d+$/.test(sStr) || !/^\d+$/.test(eStr)) return null;
+      start = parseInt(sStr, 10);
+      end = parseInt(eStr, 10);
+    } else if (/^\d+$/.test(rangePart)) {
+      const single = parseInt(rangePart, 10);
+      start = single;
+      end = slashParts.length === 2 ? max : single;
+    } else {
+      return null;
+    }
+
+    if (start < min || end > effectiveMax || start > end) return null;
+    for (let v = start; v <= end; v += step) {
+      const normalized = isDow && v === 7 ? 0 : v;
+      seen[normalized] = true;
+    }
+  }
+
+  const values = Object.keys(seen)
+    .map(function (k) {
+      return parseInt(k, 10);
+    })
+    .sort(function (a, b) {
+      return a - b;
+    });
+
+  return values.length > 0 ? values : null;
+}
+
+function parseCronExpr(cronExp) {
+  if (typeof cronExp !== "string") return null;
+  const fields = cronExp.trim().split(/\s+/);
+  if (fields.length !== 5 && fields.length !== 6) return null;
+
+  const hasSeconds = fields.length === 6;
+  const secExpr = hasSeconds ? fields[0] : "0";
+  const minExpr = hasSeconds ? fields[1] : fields[0];
+  const hourExpr = hasSeconds ? fields[2] : fields[1];
+  const domExpr = hasSeconds ? fields[3] : fields[2];
+  const monthExpr = hasSeconds ? fields[4] : fields[3];
+  const dowExpr = hasSeconds ? fields[5] : fields[4];
+
+  const secs = parseCronField(secExpr, 0, 59, false);
+  const mins = parseCronField(minExpr, 0, 59, false);
+  const hours = parseCronField(hourExpr, 0, 23, false);
+  const doms = parseCronField(domExpr, 1, 31, false);
+  const months = parseCronField(monthExpr, 1, 12, false);
+  const dows = parseCronField(dowExpr, 0, 6, true);
+
+  if (!secs || !mins || !hours || !doms || !months || !dows) return null;
+  return {
+    secs: secs,
+    mins: mins,
+    hours: hours,
+    doms: doms,
+    months: months,
+    dows: dows,
+    domRestricted: domExpr.trim() !== "*",
+    dowRestricted: dowExpr.trim() !== "*"
+  };
+}
+
+function hasTodayCronPassed(cronExp, now) {
+  const parsed = parseCronExpr(cronExp) || parseCronExpr(DEFAULT_CRON);
+  if (!parsed) return true;
+
+  const month = now.getMonth() + 1;
+  const dom = now.getDate();
+  const dow = now.getDay();
+
+  if (parsed.months.indexOf(month) === -1) return false;
+
+  const domMatch = parsed.doms.indexOf(dom) !== -1;
+  const dowMatch = parsed.dows.indexOf(dow) !== -1;
+  if (parsed.domRestricted && parsed.dowRestricted) {
+    if (!domMatch && !dowMatch) return false;
+  } else if (!domMatch || !dowMatch) {
+    return false;
+  }
+
+  const nowSeconds = now.getHours() * 3600 + now.getMinutes() * 60 + now.getSeconds();
+  const targetSeconds = parsed.hours[0] * 3600 + parsed.mins[0] * 60 + parsed.secs[0];
+  return nowSeconds >= targetSeconds;
+}
+
+function hasRunToday(lastRun, now) {
+  if (!lastRun || typeof lastRun !== "object") return false;
+  const today = formatDate(now);
+  if (lastRun.date === today) return true;
+  if (typeof lastRun.time === "string" && lastRun.time.indexOf(today) === 0) return true;
+  return false;
+}
+
+function isNetworkAvailable() {
+  if (typeof $network !== "object" || $network === null) return true;
+  const hasV4 = Object.prototype.hasOwnProperty.call($network, "v4");
+  const hasV6 = Object.prototype.hasOwnProperty.call($network, "v6");
+  if (!hasV4 && !hasV6) return true;
+  const v4Ready = Boolean($network.v4 && $network.v4.primaryAddress);
+  const v6Ready = Boolean($network.v6 && $network.v6.primaryAddress);
+  return v4Ready || v6Ready;
+}
+
+function acquireRunLock(nowMs) {
+  const raw = $persistentStore.read(RUN_LOCK_KEY);
+  if (raw) {
+    const ts = parseInt(String(raw).trim(), 10);
+    if (!isNaN(ts) && ts > 0 && nowMs >= ts && nowMs - ts < RUN_LOCK_TTL) {
+      return false;
+    }
+  }
+  $persistentStore.write(String(nowMs), RUN_LOCK_KEY);
+  return true;
+}
+
+function releaseRunLock() {
+  $persistentStore.write("", RUN_LOCK_KEY);
+}
+
+function releaseHeldLock() {
+  if (holdsRunLock) {
+    holdsRunLock = false;
+    releaseRunLock();
+  }
 }
 
 // === 纯 JS Base64 + UTF-8 解码（兼容 Surge JSC 无内置 Base64 API 环境，修复补位 \0 Bug） ===
@@ -438,7 +626,10 @@ function renderPanelStatusOnly(accountCount) {
   }
 
   if (lastRun) {
-    lines.push("上次执行: " + (lastRun.time || "未知") + " (+" + (lastRun.totalPoints || 0) + " 积分)");
+    const sourceTag = lastRun.source === "catchup" ? " [补跑]" : "";
+    lines.push(
+      "上次执行: " + (lastRun.time || "未知") + sourceTag + " (+" + (lastRun.totalPoints || 0) + " 积分)"
+    );
     if (Array.isArray(lastRun.results) && lastRun.results.length > 0) {
       for (let i = 0; i < lastRun.results.length; i++) {
         lines.push(lastRun.results[i]);
@@ -472,7 +663,11 @@ function renderPanelStatusOnly(accountCount) {
 }
 
 // === 主执行流程 ===
-function runAccounts(accountCount, notifyMode, isPanelButton) {
+function runAccounts(accountCount, notifyMode, options) {
+  const isPanelButton = Boolean(options && options.isPanelButton);
+  const isCatchup = Boolean(options && options.isCatchup);
+  const runSource = isPanelButton ? "panel" : isCatchup ? "catchup" : "cron";
+
   const results = [];
   let totalPoints = 0;
   let hasError = false;
@@ -535,15 +730,20 @@ function runAccounts(accountCount, notifyMode, isPanelButton) {
 
   function processNext() {
     if (currentIndex > accountCount) {
-      const timeStr = formatTime(new Date());
+      const endNow = new Date();
+      const dateStr = formatDate(endNow);
+      const timeStr = formatTime(endNow);
       const lastRun = {
+        date: dateStr,
         time: timeStr,
+        source: runSource,
         accountCount: accountCount,
         totalPoints: totalPoints,
         hasError: hasError,
         results: results
       };
       $persistentStore.write(JSON.stringify(lastRun), "IBL_LastRun");
+      releaseHeldLock();
 
       const summary = results.join("\n");
       const sub = "共 " + accountCount + " 个账号，总计 +" + totalPoints + " 积分";
@@ -559,8 +759,9 @@ function runAccounts(accountCount, notifyMode, isPanelButton) {
         return;
       }
 
+      const notifyTitle = isCatchup ? "i百联签到+任务（补跑）" : "i百联签到+任务";
       if (shouldNotify(notifyMode, { hasError: hasError, totalPoints: totalPoints })) {
-        $notification.post("i百联签到+任务", sub, summary);
+        $notification.post(notifyTitle, sub, summary);
       } else {
         console.log("⏭️ 通知策略为 " + notifyMode + "，本次跳过系统推送");
       }
@@ -590,8 +791,52 @@ function runAccounts(accountCount, notifyMode, isPanelButton) {
       return;
     }
 
-    runAccounts(accountCount, notifyMode, isPanelButton);
+    if (isPanelButton) {
+      runAccounts(accountCount, notifyMode, { isPanelButton: true, isCatchup: false });
+      return;
+    }
+
+    const now = new Date();
+    if (mode === "catchup") {
+      const cronExp = resolveCronExpr(args);
+      const eventName =
+        typeof $event !== "undefined" && $event && $event.name ? String($event.name) : "catchup";
+
+      if (!isNetworkAvailable()) {
+        console.log("⏭️ 补跑跳过 (" + eventName + ")：当前网络未连接");
+        finishDone();
+        return;
+      }
+      if (!hasTodayCronPassed(cronExp, now)) {
+        console.log("⏭️ 补跑跳过 (" + eventName + ")：未到今日定时点 (" + cronExp + ")");
+        finishDone();
+        return;
+      }
+      if (hasRunToday(readLastRun(), now)) {
+        console.log("⏭️ 补跑跳过 (" + eventName + ")：今日已执行过");
+        finishDone();
+        return;
+      }
+      if (!acquireRunLock(now.getTime())) {
+        console.log("⏭️ 补跑跳过 (" + eventName + ")：已有执行任务正在进行");
+        finishDone();
+        return;
+      }
+      holdsRunLock = true;
+      console.log("🔄 触发今日漏跑补跑（事件：" + eventName + "，定时：" + cronExp + "）");
+      runAccounts(accountCount, notifyMode, { isPanelButton: false, isCatchup: true });
+      return;
+    }
+
+    if (!acquireRunLock(now.getTime())) {
+      console.log("⏭️ 定时任务跳过：已有执行任务正在进行");
+      finishDone();
+      return;
+    }
+    holdsRunLock = true;
+    runAccounts(accountCount, notifyMode, { isPanelButton: false, isCatchup: false });
   } catch (err) {
+    releaseHeldLock();
     console.log("❌ i百联脚本运行异常: " + (err && err.message ? err.message : String(err)));
     if (typeof $input !== "undefined" && $input && $input.purpose === "panel") {
       finishDone({

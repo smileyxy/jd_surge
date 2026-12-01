@@ -96,6 +96,9 @@ function runSignIn(options = {}) {
         argument,
         input,
         trigger,
+        event,
+        network,
+        now,
         postHandler,
         timeoutMs = 3000
     } = options;
@@ -106,11 +109,28 @@ function runSignIn(options = {}) {
     let doneCount = 0;
     let donePayload;
 
+    let SandboxedDate = Date;
+    if (now !== undefined) {
+        const fixedTime = now instanceof Date ? now.getTime() : new Date(now).getTime();
+        SandboxedDate = class extends Date {
+            constructor(...args) {
+                if (args.length === 0) {
+                    super(fixedTime);
+                } else {
+                    super(...args);
+                }
+            }
+            static now() {
+                return fixedTime;
+            }
+        };
+    }
+
     const sandbox = {
         console: { log: (...args) => logs.push(args.join(' ')) },
         setTimeout,
         clearTimeout,
-        Date,
+        Date: SandboxedDate,
         JSON,
         Number,
         String,
@@ -121,6 +141,7 @@ function runSignIn(options = {}) {
         RegExp,
         Math,
         parseInt,
+        isNaN,
         encodeURIComponent,
         decodeURIComponent,
         // 故意不注入 atob / btoa / $base64，以贴近 Surge JSC 运行环境
@@ -149,6 +170,8 @@ function runSignIn(options = {}) {
     if (argument !== undefined) sandbox.$argument = argument;
     if (input !== undefined) sandbox.$input = input;
     if (trigger !== undefined) sandbox.$trigger = trigger;
+    if (event !== undefined) sandbox.$event = event;
+    if (network !== undefined) sandbox.$network = network;
     sandbox.global = sandbox;
 
     return new Promise((resolve, reject) => {
@@ -214,6 +237,14 @@ test('ibailian 模块元数据、MITM 与 Panel 语法符合 Surge 规范', () =
         sgmodule,
         /^ibailian_panel\s*=\s*type=generic,\s*timeout=60,/m
     );
+    assert.match(
+        sgmodule,
+        /^ibailian_catchup_start\s*=\s*type=event,\s*event-name=engine-started,\s*timeout=60,/m
+    );
+    assert.match(
+        sgmodule,
+        /^ibailian_catchup_net\s*=\s*type=event,\s*event-name=network-changed,\s*timeout=60,/m
+    );
 
     // [Panel] 引用存在的 script-name，且不混用 style= 与 icon=
     const panelLine = sgmodule.match(/^ibailian_panel\s*=\s*script-name=([a-z_]+),.+$/m);
@@ -224,21 +255,27 @@ test('ibailian 模块元数据、MITM 与 Panel 语法符合 Surge 规范', () =
     assert.match(panelLine[0], /\bicon-color=#FF6B35\b/);
 });
 
-test('ibailian 超时预算嵌套且无毫秒误写', () => {
+test('ibailian 超时预算与并发锁 TTL 嵌套正确', () => {
     const sgmodule = readFile('sgmodule');
     const signinSrc = readFile('signin');
 
     const moduleTimeout = Number(sgmodule.match(/ibailian_signin\s*=[^\n]*timeout=(\d+)/)[1]);
+    const catchupStartTimeout = Number(sgmodule.match(/ibailian_catchup_start\s*=[^\n]*timeout=(\d+)/)[1]);
+    const catchupNetTimeout = Number(sgmodule.match(/ibailian_catchup_net\s*=[^\n]*timeout=(\d+)/)[1]);
     const requestTimeout = Number(signinSrc.match(/const REQUEST_TIMEOUT = (\d+);/)[1]);
+    const lockTtl = Number(signinSrc.match(/const RUN_LOCK_TTL = (\d+);/)[1]);
 
     assert.ok(requestTimeout >= 1 && requestTimeout <= 15, `REQUEST_TIMEOUT (${requestTimeout}) 必须以秒为单位`);
     assert.ok(requestTimeout * 4 < moduleTimeout, `单次请求超时 ${requestTimeout}s 需远小于模块 timeout=${moduleTimeout}s`);
+    assert.ok(lockTtl > moduleTimeout * 1000, `RUN_LOCK_TTL (${lockTtl}ms) 需大于 ibailian_signin timeout (${moduleTimeout}s)`);
+    assert.ok(lockTtl > catchupStartTimeout * 1000, `RUN_LOCK_TTL (${lockTtl}ms) 需大于 engine-started timeout (${catchupStartTimeout}s)`);
+    assert.ok(lockTtl > catchupNetTimeout * 1000, `RUN_LOCK_TTL (${lockTtl}ms) 需大于 network-changed timeout (${catchupNetTimeout}s)`);
 });
 
 test('ibailian 远程 script-path 全部指向 smileyxy/jd_surge/main/ibailian 且本地存在', () => {
     const sgmodule = readFile('sgmodule');
     const urls = [...sgmodule.matchAll(/script-path=(https:\/\/\S+?)(?:,|\s|$)/g)].map((m) => m[1]);
-    assert.equal(urls.length, 3);
+    assert.equal(urls.length, 5);
 
     for (const url of urls) {
         assert.match(url, /^https:\/\/raw\.githubusercontent\.com\/smileyxy\/jd_surge\/main\/ibailian\/(ibailian_gettoken|ibailian_signin)\.js$/);
@@ -618,4 +655,250 @@ test('signin：网络异常与 HTTP 500 不挂起，正确标记失败并调用 
     assert.equal(res.notifications.length, 1);
     assert.match(res.notifications[0].body, /签到失败: 请求异常 - Request timeout/);
     assert.match(res.notifications[0].body, /获取任务列表失败：HTTP 500/);
+});
+
+// ============= 4. 漏跑自动补跑测试 =============
+
+test('catchup：未到今日定时点（08:59:59 vs 0 9 * * *）零请求跳过且不写 IBL_LastRun', async () => {
+    const res = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+        event: { name: 'engine-started' },
+        now: new Date(2026, 11, 1, 8, 59, 59),
+        store: { IBL_Creds_1: JSON.stringify({ membertoken: 'tok_catchup_early_1234' }) }
+    });
+
+    assert.equal(res.doneCount, 1);
+    assert.equal(res.requests.length, 0);
+    assert.equal(res.notifications.length, 0);
+    assert.equal(res.store.IBL_LastRun, undefined);
+    assert.ok(res.logs.some((line) => line.includes('未到今日定时点')));
+});
+
+test('catchup：超过定时点且今日未执行（空记录与昨日记录）正常补跑、写 source=catchup 并释放锁', async () => {
+    const okHandler = (opts, cb) => {
+        if (opts.url.endsWith('/signIn/submitSignInv2.htm')) {
+            cb(null, { status: 200 }, JSON.stringify({
+                resCode: '00100000',
+                obj: JSON.stringify({ signStatus: '0', signPoint: '3', keepDays: 5 })
+            }));
+        } else if (opts.url.endsWith('/signIn/getTaskListv2.htm')) {
+            cb(null, { status: 200 }, JSON.stringify({
+                resCode: '00100000',
+                obj: JSON.stringify({ pointTaskList: [] })
+            }));
+        }
+    };
+
+    // 场景 A：无历史记录
+    const freshRes = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+        event: { name: 'engine-started' },
+        now: new Date(2026, 11, 1, 9, 5, 0),
+        store: { IBL_Creds_1: JSON.stringify({ membertoken: 'tok_catchup_fresh_1234' }) },
+        postHandler: okHandler
+    });
+
+    assert.equal(freshRes.doneCount, 1);
+    assert.equal(freshRes.requests.length, 2);
+    assert.equal(freshRes.notifications.length, 1);
+    assert.equal(freshRes.notifications[0].title, 'i百联签到+任务（补跑）');
+    assert.equal(freshRes.notifications[0].subtitle, '共 1 个账号，总计 +3 积分');
+    assert.equal(freshRes.store.IBL_RunLock, '');
+
+    const lastRunA = JSON.parse(freshRes.store.IBL_LastRun);
+    assert.equal(lastRunA.date, '2026-12-01');
+    assert.equal(lastRunA.source, 'catchup');
+    assert.equal(lastRunA.totalPoints, 3);
+
+    // 场景 B：仅昨天执行过
+    const yesterdayRes = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+        event: { name: 'network-changed' },
+        network: { v4: { primaryAddress: '192.168.1.2' }, v6: { primaryAddress: null } },
+        now: new Date(2026, 11, 1, 11, 0, 0),
+        store: {
+            IBL_Creds_1: JSON.stringify({ membertoken: 'tok_catchup_yday_1234' }),
+            IBL_LastRun: JSON.stringify({ date: '2026-11-30', time: '2026-11-30 09:00:01', totalPoints: 2, hasError: false })
+        },
+        postHandler: okHandler
+    });
+
+    assert.equal(yesterdayRes.doneCount, 1);
+    assert.equal(yesterdayRes.requests.length, 2);
+    assert.equal(yesterdayRes.notifications[0].title, 'i百联签到+任务（补跑）');
+    assert.equal(JSON.parse(yesterdayRes.store.IBL_LastRun).date, '2026-12-01');
+});
+
+test('catchup：非命中周几跳过补跑，命中周几正常补跑（0 9 * * 1-5）', async () => {
+    const sunday = new Date(2026, 11, 6, 10, 0, 0);
+    const monday = new Date(2026, 11, 7, 10, 0, 0);
+    assert.equal(sunday.getDay(), 0);
+    assert.equal(monday.getDay(), 1);
+
+    const sundayRes = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * 1-5&account_count=1&notify_mode=all',
+        event: { name: 'engine-started' },
+        now: sunday,
+        store: { IBL_Creds_1: JSON.stringify({ membertoken: 'tok_catchup_dow_1234' }) }
+    });
+    assert.equal(sundayRes.doneCount, 1);
+    assert.equal(sundayRes.requests.length, 0);
+
+    const mondayRes = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * 1-5&account_count=1&notify_mode=all',
+        event: { name: 'engine-started' },
+        now: monday,
+        store: { IBL_Creds_1: JSON.stringify({ membertoken: 'tok_catchup_dow_1234' }) },
+        postHandler: (opts, cb) => {
+            if (opts.url.endsWith('/signIn/submitSignInv2.htm')) {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: JSON.stringify({ signStatus: '1' }) }));
+            } else {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: JSON.stringify({ pointTaskList: [] }) }));
+            }
+        }
+    });
+    assert.equal(mondayRes.doneCount, 1);
+    assert.equal(mondayRes.requests.length, 2);
+    assert.equal(JSON.parse(mondayRes.store.IBL_LastRun).date, '2026-12-07');
+});
+
+test('catchup：今日已执行过（成功 / 失败 / 旧版无 date 字段）均跳过，每日最多自动尝试 1 次', async () => {
+    const now = new Date(2026, 11, 1, 14, 0, 0);
+    const creds = JSON.stringify({ membertoken: 'tok_catchup_once_1234' });
+    const records = [
+        { date: '2026-12-01', time: '2026-12-01 09:00:05', hasError: false, source: 'cron' },
+        { date: '2026-12-01', time: '2026-12-01 09:05:10', hasError: true, source: 'catchup' },
+        { time: '2026-12-01 09:00:02', totalPoints: 5, hasError: false }
+    ];
+
+    for (const record of records) {
+        const res = await runSignIn({
+            argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+            event: { name: 'network-changed' },
+            network: { v4: { primaryAddress: '10.0.0.5' }, v6: { primaryAddress: null } },
+            now,
+            store: {
+                IBL_Creds_1: creds,
+                IBL_LastRun: JSON.stringify(record)
+            }
+        });
+        assert.equal(res.doneCount, 1);
+        assert.equal(res.requests.length, 0);
+        assert.equal(res.notifications.length, 0);
+        assert.ok(res.logs.some((line) => line.includes('今日已执行过')));
+    }
+});
+
+test('catchup：断网状态跳过且不消耗当日补跑机会，联网恢复后可正常补跑', async () => {
+    const store = { IBL_Creds_1: JSON.stringify({ membertoken: 'tok_catchup_net_1234' }) };
+    const now = new Date(2026, 11, 1, 10, 30, 0);
+
+    const offlineRes = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+        event: { name: 'network-changed' },
+        network: { v4: { primaryAddress: null }, v6: { primaryAddress: null } },
+        now,
+        store
+    });
+    assert.equal(offlineRes.doneCount, 1);
+    assert.equal(offlineRes.requests.length, 0);
+    assert.equal(store.IBL_LastRun, undefined, '断网跳过不得写入 IBL_LastRun');
+    assert.ok(offlineRes.logs.some((line) => line.includes('当前网络未连接')));
+
+    const onlineRes = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+        event: { name: 'network-changed' },
+        network: { v4: { primaryAddress: '172.20.10.2' }, v6: { primaryAddress: null } },
+        now,
+        store,
+        postHandler: (opts, cb) => {
+            if (opts.url.endsWith('/signIn/submitSignInv2.htm')) {
+                cb(null, { status: 200 }, JSON.stringify({
+                    resCode: '00100000',
+                    obj: JSON.stringify({ signStatus: '0', signPoint: '2', keepDays: 1 })
+                }));
+            } else {
+                cb(null, { status: 200 }, JSON.stringify({
+                    resCode: '00100000',
+                    obj: JSON.stringify({ pointTaskList: [] })
+                }));
+            }
+        }
+    });
+    assert.equal(onlineRes.doneCount, 1);
+    assert.equal(onlineRes.requests.length, 2);
+    assert.equal(JSON.parse(store.IBL_LastRun).source, 'catchup');
+});
+
+test('catchup & cron：并发锁防重叠执行，过期锁自动放行并在完成后释放', async () => {
+    const now = new Date(2026, 11, 1, 10, 0, 0);
+    const activeLockTs = String(now.getTime() - 10000); // 10s 前（未满 90s TTL）
+    const expiredLockTs = String(now.getTime() - 95000); // 95s 前（已超过 90s TTL）
+    const creds = JSON.stringify({ membertoken: 'tok_lock_test_123456' });
+
+    const blockedCatchup = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+        event: { name: 'network-changed' },
+        now,
+        store: { IBL_Creds_1: creds, IBL_RunLock: activeLockTs }
+    });
+    assert.equal(blockedCatchup.doneCount, 1);
+    assert.equal(blockedCatchup.requests.length, 0);
+    assert.ok(blockedCatchup.logs.some((line) => line.includes('已有执行任务正在进行')));
+
+    const blockedCron = await runSignIn({
+        argument: 'mode=cron&account_count=1&notify_mode=all',
+        now,
+        store: { IBL_Creds_1: creds, IBL_RunLock: activeLockTs }
+    });
+    assert.equal(blockedCron.doneCount, 1);
+    assert.equal(blockedCron.requests.length, 0);
+
+    const expiredStore = { IBL_Creds_1: creds, IBL_RunLock: expiredLockTs };
+    const passExpired = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+        event: { name: 'engine-started' },
+        now,
+        store: expiredStore,
+        postHandler: (opts, cb) => {
+            if (opts.url.endsWith('/signIn/submitSignInv2.htm')) {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: JSON.stringify({ signStatus: '1' }) }));
+            } else {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: JSON.stringify({ pointTaskList: [] }) }));
+            }
+        }
+    });
+    assert.equal(passExpired.doneCount, 1);
+    assert.equal(passExpired.requests.length, 2);
+    assert.equal(expiredStore.IBL_RunLock, '', '完成后应释放并发锁');
+});
+
+test('catchup：遵守 notify_mode=smart 且 Panel 只读刷新显示 [补跑] 标记', async () => {
+    const store = { IBL_Creds_1: JSON.stringify({ membertoken: 'tok_catchup_panel_1234' }) };
+
+    const smartZeroCatchup = await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=smart',
+        event: { name: 'engine-started' },
+        now: new Date(2026, 11, 1, 12, 0, 0),
+        store,
+        postHandler: (opts, cb) => {
+            if (opts.url.endsWith('/signIn/submitSignInv2.htm')) {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: JSON.stringify({ signStatus: '1' }) }));
+            } else {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: JSON.stringify({ pointTaskList: [] }) }));
+            }
+        }
+    });
+    assert.equal(smartZeroCatchup.doneCount, 1);
+    assert.equal(smartZeroCatchup.notifications.length, 0, 'smart 模式无新积分且无异常不弹窗');
+    assert.equal(JSON.parse(store.IBL_LastRun).source, 'catchup');
+
+    const panelRes = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=smart',
+        input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        store
+    });
+    assert.equal(panelRes.doneCount, 1);
+    assert.equal(panelRes.requests.length, 0);
+    assert.match(panelRes.donePayload.content, /上次执行: 2026-12-01 12:00:00 \[补跑\] \(\+0 积分\)/);
 });

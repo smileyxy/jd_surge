@@ -1,5 +1,5 @@
 #!name=i百联每日签到
-#!desc=App「i百联」每日自动签到 + 积分任务，支持多账号槽位自动抓包、通知策略与信息面板一键签到
+#!desc=App「i百联」每日自动签到 + 积分任务，支持多账号槽位自动抓包、通知策略、漏跑自动补跑与信息面板一键签到
 #!category=签到任务
 #!system=ios
 #!arguments=cron:0 9 * * *,account_count:1,capture_slot:1,notify_mode:all
@@ -17,6 +17,12 @@ ibailian_signin = type=cron, cronexp="{{{cron}}}", wake-system=true, timeout=60,
 
 # 信息面板（自动刷新只读展示状态，手动点击立即执行签到与积分任务）
 ibailian_panel = type=generic, timeout=60, script-path=https://raw.githubusercontent.com/smileyxy/jd_surge/main/ibailian/ibailian_signin.js, argument="mode=panel&account_count={{{account_count}}}&notify_mode={{{notify_mode}}}"
+
+# 漏跑补跑（Surge 引擎启动完成后检查今日是否漏跑；需 Surge iOS 5.22.0+）
+ibailian_catchup_start = type=event, event-name=engine-started, timeout=60, script-path=https://raw.githubusercontent.com/smileyxy/jd_surge/main/ibailian/ibailian_signin.js, argument="mode=catchup&cron={{{cron}}}&account_count={{{account_count}}}&notify_mode={{{notify_mode}}}"
+
+# 漏跑补跑（网络变化/恢复联网时兜底检查今日是否漏跑）
+ibailian_catchup_net = type=event, event-name=network-changed, timeout=60, script-path=https://raw.githubusercontent.com/smileyxy/jd_surge/main/ibailian/ibailian_signin.js, argument="mode=catchup&cron={{{cron}}}&account_count={{{account_count}}}&notify_mode={{{notify_mode}}}"
 
 [MITM]
 hostname = %APPEND% mh5.bl.com
