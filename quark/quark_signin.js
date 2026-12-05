@@ -480,26 +480,82 @@ function doGrowthSign(creds, callback) {
   });
 }
 
+// === 排版与宽度控制（确保 Surge 面板单行不自动折行） ===
+function charDisplayWidth(code) {
+  return code > 0x7f ? 2 : 1;
+}
+
+function truncateText(str, maxHalfWidth) {
+  const s = String(str || "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  let width = 0;
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    let step = 1;
+    let w = charDisplayWidth(code);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      step = 2;
+      w = 2;
+    }
+    if (width + w > maxHalfWidth) {
+      while (out.length > 0 && width + 2 > maxHalfWidth) {
+        const lastCode = out.charCodeAt(out.length - 1);
+        if (lastCode >= 0xdc00 && lastCode <= 0xdfff && out.length >= 2) {
+          width -= 2;
+          out = out.slice(0, -2);
+        } else {
+          width -= charDisplayWidth(lastCode);
+          out = out.slice(0, -1);
+        }
+      }
+      if (maxHalfWidth >= 2) out += "…";
+      break;
+    }
+    out += s.slice(i, i + step);
+    width += w;
+    if (step === 2) i++;
+  }
+  return out;
+}
+
+function formatShortTime(timeStr) {
+  if (typeof timeStr !== "string" || !timeStr.trim()) return "未知";
+  const m = timeStr.trim().match(/^\d{4}-(\d{2}-\d{2}\s+\d{2}:\d{2})/);
+  if (m) return m[1];
+  return truncateText(timeStr, 16);
+}
+
+function formatQuarkSignLine(rec) {
+  const prefix = rec.signedNow ? "签到：今日 +" : "签到：已签 +";
+  const shownProgress = rec.signedNow ? rec.progress + 1 : rec.progress;
+  return prefix + formatBytes(rec.dailyBytes) + " · 连签 " + shownProgress + "/" + rec.target;
+}
+
+function formatQuarkCapLine(rec) {
+  return "容量：" + formatBytes(rec.totalBytes) + " · 累计 +" + formatBytes(rec.signTotalBytes);
+}
+
+function formatQuarkTimeLine(shortTime, source, vip) {
+  const catchupTag = source === "catchup" ? " [补跑]" : "";
+  const vipTag = vip ? "88VIP" : "普通";
+  return "时间：" + shortTime + catchupTag + " · " + vipTag;
+}
+
 // === Panel 本地状态检查（零网络请求） ===
 function inspectAccountCreds(accountCount) {
   const list = [];
   for (let i = 1; i <= accountCount; i++) {
     const raw = $persistentStore.read("QUARK_Creds_" + i);
-    const label = "账号" + i;
     if (!raw || !String(raw).trim()) {
-      list.push({ index: i, status: "missing", text: label + ": ⚠️ 未配置凭证" });
+      list.push({ index: i, status: "missing", error: "未配置凭证", user: "" });
       continue;
     }
     const parsed = parseStoredCreds(raw);
     if (parsed.error) {
-      list.push({ index: i, status: "invalid", text: label + ": ❌ " + parsed.error });
+      list.push({ index: i, status: "invalid", error: parsed.error, user: "" });
     } else {
-      const userTag = parsed.creds.user ? "(" + parsed.creds.user + ")" : "";
-      list.push({
-        index: i,
-        status: "ready",
-        text: label + userTag + ": ✅ 就绪 (" + maskSecret(parsed.creds.kps) + ")"
-      });
+      list.push({ index: i, status: "ready", user: parsed.creds.user });
     }
   }
   return list;
@@ -516,52 +572,148 @@ function readLastRun() {
   }
 }
 
-function renderPanelStatusOnly(accountCount) {
+function buildPanelPayload(accountCount, lastRun, now) {
   const accounts = inspectAccountCreds(accountCount);
-  const lastRun = readLastRun();
-  let hasConfigIssue = false;
-
-  const lines = [];
+  let hasMissing = false;
+  let hasInvalid = false;
   for (let i = 0; i < accounts.length; i++) {
-    if (accounts[i].status !== "ready") hasConfigIssue = true;
-    lines.push(accounts[i].text);
+    if (accounts[i].status === "missing") hasMissing = true;
+    if (accounts[i].status === "invalid") hasInvalid = true;
   }
 
-  if (lastRun) {
-    const sourceTag = lastRun.source === "catchup" ? " [补跑]" : "";
-    lines.push(
-      "上次执行: " + (lastRun.time || "未知") + sourceTag + " (+" + formatBytes(lastRun.gainedBytes || 0) + ")"
-    );
-    if (Array.isArray(lastRun.results) && lastRun.results.length > 0) {
-      for (let i = 0; i < lastRun.results.length; i++) {
-        lines.push(lastRun.results[i]);
-      }
-    }
-  } else {
-    lines.push("上次执行: 暂无记录");
-  }
-  lines.push("点击面板立即执行网盘签到");
+  const ranToday = hasRunToday(lastRun, now);
+  const shortTime = lastRun ? formatShortTime(lastRun.time) : "";
+  const catchupTag = lastRun && lastRun.source === "catchup" ? " [补跑]" : "";
 
+  let statusTag = "待签到";
   let icon = "icloud.fill";
   let iconColor = "#2B7BFF";
-  if (hasConfigIssue) {
-    icon = "exclamationmark.triangle.fill";
-    iconColor = "#FF9500";
-  } else if (lastRun && lastRun.hasError) {
+  if (hasInvalid || (ranToday && lastRun && lastRun.hasError)) {
+    statusTag = "异常";
     icon = "xmark.circle.fill";
     iconColor = "#FF3B30";
-  } else if (lastRun) {
+  } else if (hasMissing) {
+    statusTag = "未配置";
+    icon = "exclamationmark.triangle.fill";
+    iconColor = "#FF9500";
+  } else if (ranToday) {
+    statusTag = "已签到";
     icon = "icloud.fill";
     iconColor = "#34C759";
   }
 
-  console.log("🔄 夸克网盘面板只读刷新完成（" + accountCount + " 个账号）");
-  finishDone({
-    title: "夸克网盘每日签到",
+  const lines = [];
+  if (hasMissing || hasInvalid) {
+    if (accountCount === 1) {
+      const acc = accounts[0];
+      lines.push(
+        acc.status === "missing"
+          ? "状态：⚠️ 账号1 未配置凭证"
+          : "状态：❌ 账号1 " + truncateText(acc.error, 18)
+      );
+      lines.push("提示：打开夸克网盘自动抓包");
+    } else {
+      const recMap = {};
+      if (lastRun && Array.isArray(lastRun.accounts)) {
+        for (let i = 0; i < lastRun.accounts.length; i++) {
+          recMap[lastRun.accounts[i].index] = lastRun.accounts[i];
+        }
+      }
+      for (let i = 0; i < accounts.length; i++) {
+        const acc = accounts[i];
+        if (acc.status === "missing") {
+          lines.push("账号" + acc.index + "：⚠️ 未配置凭证");
+        } else if (acc.status === "invalid") {
+          lines.push("账号" + acc.index + "：❌ " + truncateText(acc.error, 20));
+        } else {
+          const rec = recMap[acc.index];
+          if (rec && rec.status === "ok") {
+            const tag = rec.user ? truncateText(rec.user, 6) : rec.vip ? "88VIP" : "普通";
+            const prog = rec.signedNow ? rec.progress + 1 : rec.progress;
+            lines.push(
+              "账号" +
+                acc.index +
+                "(" +
+                tag +
+                ")：" +
+                (rec.signedNow ? "+" : "已签 +") +
+                formatBytes(rec.dailyBytes) +
+                " · " +
+                prog +
+                "/" +
+                rec.target
+            );
+          } else if (rec && rec.error) {
+            lines.push("账号" + acc.index + "：❌ " + truncateText(rec.error, 20));
+          } else {
+            lines.push("账号" + acc.index + "：✅ 已就绪");
+          }
+        }
+      }
+      lines.push(lastRun ? "时间：" + shortTime + catchupTag : "提示：打开夸克网盘自动抓包");
+    }
+  } else if (!lastRun) {
+    lines.push("状态：凭证已就绪，今日待签到");
+    lines.push("提示：点击右上角按钮立即执行");
+  } else if (!Array.isArray(lastRun.accounts) || lastRun.accounts.length === 0) {
+    if (Array.isArray(lastRun.results)) {
+      for (let i = 0; i < lastRun.results.length; i++) {
+        lines.push(truncateText(lastRun.results[i], 32));
+      }
+    }
+    lines.push("时间：" + shortTime + catchupTag);
+  } else if (accountCount === 1) {
+    const rec = lastRun.accounts[0];
+    if (rec && rec.status === "ok") {
+      lines.push(formatQuarkSignLine(rec));
+      lines.push(formatQuarkCapLine(rec));
+      lines.push(formatQuarkTimeLine(shortTime, lastRun.source, rec.vip));
+    } else if (rec) {
+      lines.push("状态：❌ " + (rec.errorLabel || "签到异常"));
+      lines.push("原因：" + truncateText(rec.error || "未知错误", 26));
+      lines.push("时间：" + shortTime + catchupTag);
+    }
+  } else {
+    for (let i = 0; i < accountCount; i++) {
+      const rec = lastRun.accounts[i];
+      if (!rec) {
+        lines.push("账号" + (i + 1) + "：⏳ 待执行");
+      } else if (rec.status === "ok") {
+        const tag = rec.user ? truncateText(rec.user, 6) : rec.vip ? "88VIP" : "普通";
+        const prog = rec.signedNow ? rec.progress + 1 : rec.progress;
+        lines.push(
+          "账号" +
+            rec.index +
+            "(" +
+            tag +
+            ")：" +
+            (rec.signedNow ? "+" : "已签 +") +
+            formatBytes(rec.dailyBytes) +
+            " · " +
+            prog +
+            "/" +
+            rec.target
+        );
+        lines.push(formatQuarkCapLine(rec));
+      } else {
+        lines.push("账号" + rec.index + "：❌ " + truncateText(rec.error || "执行异常", 22));
+      }
+    }
+    lines.push("时间：" + shortTime + catchupTag);
+  }
+
+  return {
+    title: "夸克网盘 · " + statusTag,
     content: lines.join("\n"),
     icon: icon,
     "icon-color": iconColor
-  });
+  };
+}
+
+function renderPanelStatusOnly(accountCount) {
+  const payload = buildPanelPayload(accountCount, readLastRun(), new Date());
+  console.log("🔄 夸克网盘面板只读刷新完成（" + accountCount + " 个账号）");
+  finishDone(payload);
 }
 
 // === 主执行流程 ===
@@ -571,6 +723,7 @@ function runAccounts(accountCount, notifyMode, options) {
   const runSource = isPanelButton ? "panel" : isCatchup ? "catchup" : "cron";
 
   const results = [];
+  const accountRecords = [];
   let gainedBytes = 0;
   let signedCount = 0;
   let hasError = false;
@@ -583,8 +736,16 @@ function runAccounts(accountCount, notifyMode, options) {
 
     if (parsed.error) {
       hasError = true;
-      console.log((parsed.error === "未配置凭证" ? "⚠️ " : "❌ ") + label + " " + parsed.error);
-      results.push(label + ": " + parsed.error);
+      const errStatus = parsed.error === "未配置凭证" ? "missing" : "invalid";
+      console.log((errStatus === "missing" ? "⚠️ " : "❌ ") + label + " " + parsed.error);
+      accountRecords.push({
+        index: index,
+        user: "",
+        status: errStatus,
+        errorLabel: parsed.error,
+        error: parsed.error
+      });
+      results.push(label + "：" + parsed.error);
       callback();
       return;
     }
@@ -596,41 +757,53 @@ function runAccounts(accountCount, notifyMode, options) {
     getGrowthInfo(creds, function (infoErr, info) {
       if (infoErr) {
         hasError = true;
+        const cleanErr = infoErr.replace(/^获取成长信息失败:\s*/, "");
         console.log("❌ " + baseLabel + " " + infoErr);
-        results.push(baseLabel + ": " + infoErr);
+        accountRecords.push({
+          index: index,
+          user: creds.user,
+          status: "error",
+          errorLabel: "获取信息失败",
+          error: cleanErr
+        });
+        results.push(baseLabel + "：" + infoErr);
         callback();
         return;
       }
 
-      const vipLabel = info["88VIP"] ? "88VIP" : "普通用户";
+      const vip = Boolean(info["88VIP"]);
+      const vipLabel = vip ? "88VIP" : "普通用户";
       const accountLabel = creds.user
         ? label + "(" + creds.user + "·" + vipLabel + ")"
         : label + "(" + vipLabel + ")";
-      const totalCap = formatBytes(info.total_capacity || 0);
-      const signComp = info.cap_composition && info.cap_composition.sign_reward ? info.cap_composition.sign_reward : 0;
-      const totalSignCap = formatBytes(signComp);
+      const totalBytes = Number(info.total_capacity) || 0;
+      const signTotalBytes =
+        info.cap_composition && info.cap_composition.sign_reward ? Number(info.cap_composition.sign_reward) || 0 : 0;
+      const totalCap = formatBytes(totalBytes);
       const capSign = info.cap_sign || {};
       const progress = Number(capSign.sign_progress) || 0;
       const target = Number(capSign.sign_target) || 0;
 
       if (capSign.sign_daily) {
-        const dailyReward = formatBytes(capSign.sign_daily_reward || 0);
+        const dailyBytes = Number(capSign.sign_daily_reward) || 0;
+        const dailyReward = formatBytes(dailyBytes);
         console.log(
           "⏭️ " + accountLabel + " 今日已签到 +" + dailyReward + " (" + progress + "/" + target + ") | 总容量 " + totalCap
         );
+        accountRecords.push({
+          index: index,
+          user: creds.user,
+          status: "ok",
+          vip: vip,
+          signedNow: false,
+          dailyBytes: dailyBytes,
+          progress: progress,
+          target: target,
+          totalBytes: totalBytes,
+          signTotalBytes: signTotalBytes
+        });
         results.push(
-          accountLabel +
-            ": 今日已签到 +" +
-            dailyReward +
-            " (" +
-            progress +
-            "/" +
-            target +
-            ") | 总容量 " +
-            totalCap +
-            " (累计+" +
-            totalSignCap +
-            ")"
+          accountLabel + "：今日已签 +" + dailyReward + " (" + progress + "/" + target + ") · 总容量 " + totalCap
         );
         callback();
         return;
@@ -654,24 +827,40 @@ function runAccounts(accountCount, notifyMode, options) {
               ") | 总容量 " +
               totalCap
           );
+          accountRecords.push({
+            index: index,
+            user: creds.user,
+            status: "ok",
+            vip: vip,
+            signedNow: true,
+            dailyBytes: reward,
+            progress: progress,
+            target: target,
+            totalBytes: totalBytes,
+            signTotalBytes: signTotalBytes
+          });
           results.push(
             accountLabel +
-              ": 签到成功 +" +
+              "：今日 +" +
               rewardStr +
               " (" +
               (progress + 1) +
               "/" +
               target +
-              ") | 总容量 " +
-              totalCap +
-              " (累计+" +
-              totalSignCap +
-              ")"
+              ") · 总容量 " +
+              totalCap
           );
         } else {
           hasError = true;
           console.log("❌ " + accountLabel + " 签到失败: " + rewardOrErr);
-          results.push(accountLabel + ": 签到失败 - " + rewardOrErr);
+          accountRecords.push({
+            index: index,
+            user: creds.user,
+            status: "error",
+            errorLabel: "签到执行失败",
+            error: String(rewardOrErr)
+          });
+          results.push(accountLabel + "：签到失败 - " + rewardOrErr);
         }
         callback();
       });
@@ -691,28 +880,48 @@ function runAccounts(accountCount, notifyMode, options) {
         gainedBytes: gainedBytes,
         signedCount: signedCount,
         hasError: hasError,
-        results: results
+        results: results,
+        accounts: accountRecords
       };
       $persistentStore.write(JSON.stringify(lastRun), "QUARK_LastRun");
       releaseHeldLock();
 
-      const summary = results.join("\n");
-      const sub = "共 " + accountCount + " 个账号，本次新增 +" + formatBytes(gainedBytes);
-      console.log((hasError ? "⚠️ " : "✅ ") + "夸克网盘执行完毕：" + sub);
+      console.log(
+        (hasError ? "⚠️ " : "✅ ") +
+          "夸克网盘执行完毕：共 " +
+          accountCount +
+          " 个账号，本次新增 +" +
+          formatBytes(gainedBytes)
+      );
 
       if (isPanelButton) {
-        finishDone({
-          title: "夸克网盘每日签到",
-          content: "本次完成 (" + timeStr + ") | 新增 +" + formatBytes(gainedBytes) + "\n" + summary,
-          icon: hasError ? "xmark.circle.fill" : "icloud.fill",
-          "icon-color": hasError ? "#FF3B30" : "#34C759"
-        });
+        finishDone(buildPanelPayload(accountCount, lastRun, endNow));
         return;
       }
 
       const notifyTitle = isCatchup ? "夸克网盘签到（补跑）" : "夸克网盘签到";
       if (shouldNotify(notifyMode, { hasError: hasError, gainedBytes: gainedBytes })) {
-        $notification.post(notifyTitle, sub, summary);
+        let sub = "共 " + accountCount + " 个账号 · 新增 +" + formatBytes(gainedBytes);
+        let body = results.join("\n");
+
+        if (accountCount === 1 && accountRecords[0]) {
+          const rec = accountRecords[0];
+          if (rec.status === "ok") {
+            const shownProgress = rec.signedNow ? rec.progress + 1 : rec.progress;
+            sub = rec.signedNow
+              ? "今日 +" + formatBytes(rec.dailyBytes) + " · 连签 " + shownProgress + "/" + rec.target
+              : "今日已签 · 连签 " + shownProgress + "/" + rec.target;
+            body = formatQuarkSignLine(rec) + "\n" + formatQuarkCapLine(rec);
+          } else {
+            sub = "签到存在异常";
+            body =
+              rec.status === "missing"
+                ? "状态：⚠️ 未配置凭证\n提示：打开夸克网盘自动抓包"
+                : "状态：❌ " + rec.errorLabel + "\n原因：" + rec.error;
+          }
+        }
+
+        $notification.post(notifyTitle, sub, body);
       } else {
         console.log("⏭️ 通知策略为 " + notifyMode + "，本次跳过系统推送");
       }
@@ -791,8 +1000,8 @@ function runAccounts(accountCount, notifyMode, options) {
     console.log("❌ 夸克网盘脚本运行异常: " + (err && err.message ? err.message : String(err)));
     if (typeof $input !== "undefined" && $input && $input.purpose === "panel") {
       finishDone({
-        title: "夸克网盘每日签到",
-        content: "❌ 执行异常：" + (err && err.message ? err.message : String(err)),
+        title: "夸克网盘 · 异常",
+        content: "状态：❌ 脚本运行异常\n原因：" + truncateText(err && err.message ? err.message : String(err), 26),
         icon: "xmark.circle.fill",
         "icon-color": "#FF3B30"
       });

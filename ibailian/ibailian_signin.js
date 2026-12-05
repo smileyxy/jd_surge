@@ -449,26 +449,29 @@ function doSignIn(creds, callback) {
   const body = '{"channelId":1,"buId":"3000","shopId":"-1"}';
   postGateway("/signIn/submitSignInv2.htm", creds, body, function (err, parsed) {
     if (err) {
-      callback({ ok: false, message: "签到失败: " + err, points: 0 });
+      callback({ ok: false, signedNow: false, points: 0, keepDays: 0, error: err, message: "签到失败: " + err });
       return;
     }
     if (parsed.resCode === "00100000") {
       const obj = parsed._obj || {};
       if (obj.signStatus === "1") {
-        callback({ ok: true, message: "今日已签到", points: 0 });
+        callback({ ok: true, signedNow: false, points: 0, keepDays: obj.keepDays || 0, message: "今日已签到" });
       } else {
         const pts = parseInt(obj.signPoint, 10) || 0;
+        const keepDays = obj.keepDays || "?";
         callback({
           ok: true,
-          message: "签到成功 +" + pts + "积分（连续" + (obj.keepDays || "?") + "天）",
-          points: pts
+          signedNow: true,
+          points: pts,
+          keepDays: keepDays,
+          message: "签到成功 +" + pts + "积分（连续" + keepDays + "天）"
         });
       }
       return;
     }
     const inner = parsed._obj || {};
     const msg = inner.errMsg || parsed.errMsg || parsed.msg || ("resCode " + parsed.resCode);
-    callback({ ok: false, message: "签到失败: " + msg, points: 0 });
+    callback({ ok: false, signedNow: false, points: 0, keepDays: 0, error: msg, message: "签到失败: " + msg });
   });
 }
 
@@ -519,7 +522,16 @@ function doAllTasks(creds, label, callback) {
   getTaskList(creds, function (err, tasks) {
     if (err) {
       console.log("❌ [" + label + "] " + err);
-      callback({ ok: false, message: err, points: 0, total: 0 });
+      callback({
+        ok: false,
+        message: err,
+        error: err.replace(/^获取任务列表失败：/, ""),
+        points: 0,
+        doneCount: 0,
+        todoDone: 0,
+        failCount: 0,
+        total: 0
+      });
       return;
     }
 
@@ -540,6 +552,9 @@ function doAllTasks(creds, label, callback) {
         ok: true,
         message: "任务：已完成 " + done.length + "/" + tasks.length + "（无待做任务）",
         points: 0,
+        doneCount: done.length,
+        todoDone: 0,
+        failCount: 0,
         total: tasks.length
       });
       return;
@@ -552,7 +567,16 @@ function doAllTasks(creds, label, callback) {
     function processTask(idx) {
       if (idx >= todo.length) {
         const summary = "任务：完成" + taskDone + "个 失败" + taskFail + "个 共+" + taskPoints + "积分";
-        callback({ ok: taskFail === 0, message: summary, points: taskPoints, total: tasks.length });
+        callback({
+          ok: taskFail === 0,
+          message: summary,
+          error: taskFail > 0 ? "失败 " + taskFail + " 个任务" : "",
+          points: taskPoints,
+          doneCount: done.length,
+          todoDone: taskDone,
+          failCount: taskFail,
+          total: tasks.length
+        });
         return;
       }
 
@@ -575,29 +599,103 @@ function doAllTasks(creds, label, callback) {
   });
 }
 
+// === 排版与宽度控制（确保 Surge 面板单行不自动折行） ===
+function charDisplayWidth(code) {
+  return code > 0x7f ? 2 : 1;
+}
+
+function truncateText(str, maxHalfWidth) {
+  const s = String(str || "").replace(/\s+/g, " ").trim();
+  if (!s) return "";
+  let width = 0;
+  let out = "";
+  for (let i = 0; i < s.length; i++) {
+    const code = s.charCodeAt(i);
+    let step = 1;
+    let w = charDisplayWidth(code);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < s.length) {
+      step = 2;
+      w = 2;
+    }
+    if (width + w > maxHalfWidth) {
+      while (out.length > 0 && width + 2 > maxHalfWidth) {
+        const lastCode = out.charCodeAt(out.length - 1);
+        if (lastCode >= 0xdc00 && lastCode <= 0xdfff && out.length >= 2) {
+          width -= 2;
+          out = out.slice(0, -2);
+        } else {
+          width -= charDisplayWidth(lastCode);
+          out = out.slice(0, -1);
+        }
+      }
+      if (maxHalfWidth >= 2) out += "…";
+      break;
+    }
+    out += s.slice(i, i + step);
+    width += w;
+    if (step === 2) i++;
+  }
+  return out;
+}
+
+function formatShortTime(timeStr) {
+  if (typeof timeStr !== "string" || !timeStr.trim()) return "未知";
+  const m = timeStr.trim().match(/^\d{4}-(\d{2}-\d{2}\s+\d{2}:\d{2})/);
+  if (m) return m[1];
+  return truncateText(timeStr, 16);
+}
+
+function formatIblSignLine(rec) {
+  if (!rec.signOk) {
+    return "签到：❌ " + truncateText(rec.signError || "签到失败", 23);
+  }
+  if (rec.signedNow) {
+    return "签到：今日 +" + rec.signPoints + " 积分 · 连续 " + (rec.keepDays || "?") + " 天";
+  }
+  return "签到：今日已签到";
+}
+
+function formatIblTaskLine(rec) {
+  if (!rec.taskOk && rec.taskTotal === 0) {
+    return "任务：❌ " + truncateText(rec.taskError || "获取失败", 23);
+  }
+  if (rec.taskFail > 0) {
+    return "任务：成 " + rec.taskTodoDone + " / 败 " + rec.taskFail + " · +" + rec.taskPoints + " 积分";
+  }
+  if (rec.taskTodoDone > 0) {
+    return "任务：完成 " + rec.taskTodoDone + " 个 · 共 +" + rec.taskPoints + " 积分";
+  }
+  return "任务：已完成 " + rec.taskDoneCount + "/" + rec.taskTotal + "（无待做）";
+}
+
+function formatIblTimeLine(shortTime, source, totalPoints) {
+  if (source === "catchup") {
+    return "时间：" + shortTime + " · 补跑";
+  }
+  if (totalPoints > 0) {
+    return "时间：" + shortTime + " · 共 +" + totalPoints + " 分";
+  }
+  return "时间：" + shortTime;
+}
+
 // === Panel 本地状态检查（零网络请求） ===
 function inspectAccountCreds(accountCount) {
   const list = [];
   for (let i = 1; i <= accountCount; i++) {
     const raw = $persistentStore.read("IBL_Creds_" + i);
-    const label = "账号" + i;
-    if (!raw) {
-      list.push({ index: i, status: "missing", text: label + ": ⚠️ 未配置凭证" });
+    if (!raw || !String(raw).trim()) {
+      list.push({ index: i, status: "missing", error: "未配置凭证" });
       continue;
     }
     try {
       const creds = JSON.parse(raw);
       if (!creds || !creds.membertoken) {
-        list.push({ index: i, status: "invalid", text: label + ": ❌ 缺少 membertoken" });
+        list.push({ index: i, status: "invalid", error: "缺少 membertoken" });
       } else {
-        list.push({
-          index: i,
-          status: "ready",
-          text: label + ": ✅ 就绪 (" + maskToken(String(creds.membertoken)) + ")"
-        });
+        list.push({ index: i, status: "ready" });
       }
     } catch (e) {
-      list.push({ index: i, status: "invalid", text: label + ": ❌ 凭证格式错误" });
+      list.push({ index: i, status: "invalid", error: "凭证格式错误" });
     }
   }
   return list;
@@ -614,52 +712,123 @@ function readLastRun() {
   }
 }
 
-function renderPanelStatusOnly(accountCount) {
+function formatIblMultiAccountLine(rec) {
+  if (rec.status !== "ok") {
+    return "账号" + rec.index + "：❌ " + truncateText(rec.error || "执行异常", 22);
+  }
+  const completedCount = rec.taskDoneCount + rec.taskTodoDone;
+  const taskBrief = !rec.taskOk ? "任务异常" : "任务 " + completedCount + "/" + rec.taskTotal;
+  const signBrief =
+    rec.accountPoints > 0 ? "+" + rec.accountPoints + " 积分" : rec.signedNow ? "+0 积分" : "已签到";
+  return "账号" + rec.index + "：" + signBrief + " · " + taskBrief;
+}
+
+function buildPanelPayload(accountCount, lastRun, now) {
   const accounts = inspectAccountCreds(accountCount);
-  const lastRun = readLastRun();
-  let hasConfigIssue = false;
-
-  const lines = [];
+  let hasMissing = false;
+  let hasInvalid = false;
   for (let i = 0; i < accounts.length; i++) {
-    if (accounts[i].status !== "ready") hasConfigIssue = true;
-    lines.push(accounts[i].text);
+    if (accounts[i].status === "missing") hasMissing = true;
+    if (accounts[i].status === "invalid") hasInvalid = true;
   }
 
-  if (lastRun) {
-    const sourceTag = lastRun.source === "catchup" ? " [补跑]" : "";
-    lines.push(
-      "上次执行: " + (lastRun.time || "未知") + sourceTag + " (+" + (lastRun.totalPoints || 0) + " 积分)"
-    );
-    if (Array.isArray(lastRun.results) && lastRun.results.length > 0) {
-      for (let i = 0; i < lastRun.results.length; i++) {
-        lines.push(lastRun.results[i]);
-      }
-    }
-  } else {
-    lines.push("上次执行: 暂无记录");
-  }
-  lines.push("点击面板立即执行签到与积分任务");
+  const ranToday = hasRunToday(lastRun, now);
+  const shortTime = lastRun ? formatShortTime(lastRun.time) : "";
+  const catchupTag = lastRun && lastRun.source === "catchup" ? " · 补跑" : "";
 
+  let statusTag = "待签到";
   let icon = "gift.fill";
   let iconColor = "#FF6B35";
-  if (hasConfigIssue) {
-    icon = "exclamationmark.triangle.fill";
-    iconColor = "#FF9500";
-  } else if (lastRun && lastRun.hasError) {
+  if (hasInvalid || (ranToday && lastRun && lastRun.hasError)) {
+    statusTag = "异常";
     icon = "xmark.circle.fill";
     iconColor = "#FF3B30";
-  } else if (lastRun) {
+  } else if (hasMissing) {
+    statusTag = "未配置";
+    icon = "exclamationmark.triangle.fill";
+    iconColor = "#FF9500";
+  } else if (ranToday) {
+    statusTag = "已签到";
     icon = "gift.fill";
     iconColor = "#34C759";
   }
 
-  console.log("🔄 i百联面板只读刷新完成（" + accountCount + " 个账号）");
-  finishDone({
-    title: "i百联每日签到",
+  const lines = [];
+  if (hasMissing || hasInvalid) {
+    if (accountCount === 1) {
+      const acc = accounts[0];
+      lines.push(
+        acc.status === "missing"
+          ? "状态：⚠️ 账号1 未配置凭证"
+          : "状态：❌ 账号1 " + truncateText(acc.error, 18)
+      );
+      lines.push("提示：打开 App 积分页自动抓包");
+    } else {
+      const recMap = {};
+      if (lastRun && Array.isArray(lastRun.accounts)) {
+        for (let i = 0; i < lastRun.accounts.length; i++) {
+          recMap[lastRun.accounts[i].index] = lastRun.accounts[i];
+        }
+      }
+      for (let i = 0; i < accounts.length; i++) {
+        const acc = accounts[i];
+        if (acc.status === "missing") {
+          lines.push("账号" + acc.index + "：⚠️ 未配置凭证");
+        } else if (acc.status === "invalid") {
+          lines.push("账号" + acc.index + "：❌ " + truncateText(acc.error, 20));
+        } else if (recMap[acc.index]) {
+          lines.push(formatIblMultiAccountLine(recMap[acc.index]));
+        } else {
+          lines.push("账号" + acc.index + "：✅ 已就绪");
+        }
+      }
+      lines.push(lastRun ? "时间：" + shortTime + catchupTag : "提示：打开 App 积分页自动抓包");
+    }
+  } else if (!lastRun) {
+    lines.push("状态：凭证已就绪，今日待签到");
+    lines.push("提示：点击右上角按钮立即执行");
+  } else if (!Array.isArray(lastRun.accounts) || lastRun.accounts.length === 0) {
+    if (Array.isArray(lastRun.results)) {
+      for (let i = 0; i < lastRun.results.length; i++) {
+        lines.push(truncateText(lastRun.results[i], 32));
+      }
+    }
+    lines.push(formatIblTimeLine(shortTime, lastRun.source, lastRun.totalPoints || 0));
+  } else if (accountCount === 1) {
+    const rec = lastRun.accounts[0];
+    if (rec && rec.status === "ok") {
+      lines.push(formatIblSignLine(rec));
+      lines.push(formatIblTaskLine(rec));
+      lines.push(formatIblTimeLine(shortTime, lastRun.source, lastRun.totalPoints || 0));
+    } else if (rec) {
+      lines.push("状态：❌ " + truncateText(rec.error || "执行异常", 24));
+      lines.push("提示：打开 App 积分页更新凭证");
+      lines.push("时间：" + shortTime + catchupTag);
+    }
+  } else {
+    for (let i = 0; i < accountCount; i++) {
+      const rec = lastRun.accounts[i];
+      if (!rec) {
+        lines.push("账号" + (i + 1) + "：⏳ 待执行");
+      } else {
+        lines.push(formatIblMultiAccountLine(rec));
+      }
+    }
+    lines.push(formatIblTimeLine(shortTime, lastRun.source, lastRun.totalPoints || 0));
+  }
+
+  return {
+    title: "i百联 · " + statusTag,
     content: lines.join("\n"),
     icon: icon,
     "icon-color": iconColor
-  });
+  };
+}
+
+function renderPanelStatusOnly(accountCount) {
+  const payload = buildPanelPayload(accountCount, readLastRun(), new Date());
+  console.log("🔄 i百联面板只读刷新完成（" + accountCount + " 个账号）");
+  finishDone(payload);
 }
 
 // === 主执行流程 ===
@@ -669,6 +838,7 @@ function runAccounts(accountCount, notifyMode, options) {
   const runSource = isPanelButton ? "panel" : isCatchup ? "catchup" : "cron";
 
   const results = [];
+  const accountRecords = [];
   let totalPoints = 0;
   let hasError = false;
   let currentIndex = 1;
@@ -681,7 +851,8 @@ function runAccounts(accountCount, notifyMode, options) {
     if (!raw) {
       hasError = true;
       console.log("⚠️ " + label + " 未配置凭证");
-      results.push(label + ": 未配置凭证");
+      accountRecords.push({ index: index, status: "missing", error: "未配置凭证", accountPoints: 0 });
+      results.push(label + "：⚠️ 未配置凭证");
       callback();
       return;
     }
@@ -692,7 +863,8 @@ function runAccounts(accountCount, notifyMode, options) {
     } catch (e) {
       hasError = true;
       console.log("❌ " + label + " 凭证 JSON 解析失败");
-      results.push(label + ": 凭证格式错误");
+      accountRecords.push({ index: index, status: "invalid", error: "凭证格式错误", accountPoints: 0 });
+      results.push(label + "：❌ 凭证格式错误");
       callback();
       return;
     }
@@ -700,29 +872,44 @@ function runAccounts(accountCount, notifyMode, options) {
     if (!creds || !creds.membertoken) {
       hasError = true;
       console.log("❌ " + label + " 凭证缺少 membertoken");
-      results.push(label + ": 缺少 membertoken");
+      accountRecords.push({ index: index, status: "invalid", error: "缺少 membertoken", accountPoints: 0 });
+      results.push(label + "：❌ 缺少 membertoken");
       callback();
       return;
     }
 
     console.log("🔄 开始执行 " + label + " (" + maskToken(String(creds.membertoken)) + ")");
     let accountPoints = 0;
-    const lines = [];
 
     doSignIn(creds, function (signRes) {
       if (!signRes.ok) hasError = true;
       accountPoints += signRes.points;
-      lines.push(signRes.message);
       console.log((signRes.ok ? "✅ " : "❌ ") + label + " " + signRes.message);
 
       doAllTasks(creds, label, function (taskRes) {
         if (!taskRes.ok) hasError = true;
         accountPoints += taskRes.points;
-        lines.push(taskRes.message);
         totalPoints += accountPoints;
 
-        const summaryLine = label + "(" + accountPoints + "积分): " + lines.join(" | ");
-        results.push(summaryLine);
+        const rec = {
+          index: index,
+          status: "ok",
+          signOk: signRes.ok,
+          signedNow: signRes.signedNow,
+          signPoints: signRes.points,
+          keepDays: signRes.keepDays,
+          signError: signRes.error || "",
+          taskOk: taskRes.ok,
+          taskPoints: taskRes.points,
+          taskDoneCount: taskRes.doneCount,
+          taskTodoDone: taskRes.todoDone,
+          taskFail: taskRes.failCount,
+          taskTotal: taskRes.total,
+          taskError: taskRes.error || "",
+          accountPoints: accountPoints
+        };
+        accountRecords.push(rec);
+        results.push(label + "：" + signRes.message + " · " + taskRes.message);
         callback();
       });
     });
@@ -740,28 +927,51 @@ function runAccounts(accountCount, notifyMode, options) {
         accountCount: accountCount,
         totalPoints: totalPoints,
         hasError: hasError,
-        results: results
+        results: results,
+        accounts: accountRecords
       };
       $persistentStore.write(JSON.stringify(lastRun), "IBL_LastRun");
       releaseHeldLock();
 
-      const summary = results.join("\n");
-      const sub = "共 " + accountCount + " 个账号，总计 +" + totalPoints + " 积分";
-      console.log((hasError ? "⚠️ " : "✅ ") + "i百联执行完毕：" + sub);
+      console.log(
+        (hasError ? "⚠️ " : "✅ ") +
+          "i百联执行完毕：共 " +
+          accountCount +
+          " 个账号，总计 +" +
+          totalPoints +
+          " 积分"
+      );
 
       if (isPanelButton) {
-        finishDone({
-          title: "i百联每日签到",
-          content: "本次完成 (" + timeStr + ") | 总计 +" + totalPoints + " 积分\n" + summary,
-          icon: hasError ? "xmark.circle.fill" : "gift.fill",
-          "icon-color": hasError ? "#FF3B30" : "#34C759"
-        });
+        finishDone(buildPanelPayload(accountCount, lastRun, endNow));
         return;
       }
 
       const notifyTitle = isCatchup ? "i百联签到+任务（补跑）" : "i百联签到+任务";
       if (shouldNotify(notifyMode, { hasError: hasError, totalPoints: totalPoints })) {
-        $notification.post(notifyTitle, sub, summary);
+        let sub = "共 " + accountCount + " 个账号 · 总计 +" + totalPoints + " 积分";
+        let body = results.join("\n");
+
+        if (accountCount === 1 && accountRecords[0]) {
+          const rec = accountRecords[0];
+          if (rec.status === "ok") {
+            sub =
+              totalPoints > 0
+                ? "本次共 +" + totalPoints + " 积分"
+                : hasError
+                  ? "执行存在异常"
+                  : "今日签到与任务已完成";
+            body = formatIblSignLine(rec) + "\n" + formatIblTaskLine(rec);
+          } else {
+            sub = "执行存在异常";
+            body =
+              rec.status === "missing"
+                ? "状态：⚠️ 未配置凭证\n提示：打开 App 积分页自动抓包"
+                : "状态：❌ " + rec.error;
+          }
+        }
+
+        $notification.post(notifyTitle, sub, body);
       } else {
         console.log("⏭️ 通知策略为 " + notifyMode + "，本次跳过系统推送");
       }
@@ -840,8 +1050,8 @@ function runAccounts(accountCount, notifyMode, options) {
     console.log("❌ i百联脚本运行异常: " + (err && err.message ? err.message : String(err)));
     if (typeof $input !== "undefined" && $input && $input.purpose === "panel") {
       finishDone({
-        title: "i百联每日签到",
-        content: "❌ 执行异常：" + (err && err.message ? err.message : String(err)),
+        title: "i百联 · 异常",
+        content: "状态：❌ 脚本运行异常\n原因：" + truncateText(err && err.message ? err.message : String(err), 26),
         icon: "xmark.circle.fill",
         "icon-color": "#FF3B30"
       });

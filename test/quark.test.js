@@ -444,15 +444,18 @@ test('quark_signin：未签到时先 GET info 再 POST sign、保留编码、格
     assert.equal(res.requests.length, 2);
     assert.equal(res.notifications.length, 1);
     assert.equal(res.notifications[0].title, '夸克网盘签到');
-    assert.equal(res.notifications[0].subtitle, '共 1 个账号，本次新增 +50.00 MB');
-    assert.match(res.notifications[0].body, /账号1\(主号·88VIP\): 签到成功 \+50\.00 MB \(4\/7\)/);
-    assert.match(res.notifications[0].body, /总容量 6\.00 TB/);
+    assert.equal(res.notifications[0].subtitle, '今日 +50.00 MB · 连签 4/7');
+    assert.equal(
+        res.notifications[0].body,
+        '签到：今日 +50.00 MB · 连签 4/7\n容量：6.00 TB · 累计 +500.00 MB'
+    );
     assert.equal(res.logs.join('\n').includes(creds1.kps), false);
 
     const lastRun = JSON.parse(res.store.QUARK_LastRun);
     assert.equal(lastRun.gainedBytes, 50 * 1024 * 1024);
     assert.equal(lastRun.signedCount, 1);
     assert.equal(lastRun.hasError, false);
+    assert.equal(lastRun.accounts.length, 1);
 });
 
 test('quark_signin：今日已签到只发 GET 不发 POST 且 gainedBytes 为 0', async () => {
@@ -485,7 +488,8 @@ test('quark_signin：今日已签到只发 GET 不发 POST 且 gainedBytes 为 0
 
     assert.equal(res.doneCount, 1);
     assert.equal(res.requests.length, 1);
-    assert.match(res.notifications[0].body, /今日已签到 \+20\.00 MB \(5\/7\)/);
+    assert.equal(res.notifications[0].subtitle, '今日已签 · 连签 5/7');
+    assert.match(res.notifications[0].body, /^签到：已签 \+20\.00 MB · 连签 5\/7/);
     assert.equal(JSON.parse(res.store.QUARK_LastRun).gainedBytes, 0);
 });
 
@@ -516,9 +520,9 @@ test('quark_signin：兼容原青龙分号格式与多账号故障隔离', async
     assert.equal(res.requests.length, 1);
     const lastRun = JSON.parse(res.store.QUARK_LastRun);
     assert.equal(lastRun.hasError, true);
-    assert.match(res.notifications[0].body, /账号1\(张三·普通用户\): 今日已签到/);
-    assert.match(res.notifications[0].body, /账号2: 凭证格式错误/);
-    assert.match(res.notifications[0].body, /账号3: 未配置凭证/);
+    assert.match(res.notifications[0].body, /账号1\(张三·普通用户\)：今日已签 \+10\.00 MB \(1\/7\)/);
+    assert.match(res.notifications[0].body, /账号2：凭证格式错误/);
+    assert.match(res.notifications[0].body, /账号3：未配置凭证/);
 });
 
 test('quark_signin：4 种 notify_mode 在已签 / 新签到 / 失败场景下行为准确', async () => {
@@ -608,16 +612,19 @@ test('quark_signin：Panel 自动刷新只读本地状态（零请求），按�
     assert.equal(autoRefresh.doneCount, 1);
     assert.equal(autoRefresh.requests.length, 0);
     assert.equal(autoRefresh.notifications.length, 0);
-    assert.equal(autoRefresh.donePayload.title, '夸克网盘每日签到');
+    assert.equal(autoRefresh.donePayload.title, '夸克网盘 · 待签到');
     assert.equal(autoRefresh.donePayload.icon, 'icloud.fill');
     assert.equal(autoRefresh.donePayload['icon-color'], '#2B7BFF');
-    assert.match(autoRefresh.donePayload.content, /账号1\(测试号\): ✅ 就绪/);
-    assert.match(autoRefresh.donePayload.content, /上次执行: 暂无记录/);
+    assert.equal(
+        autoRefresh.donePayload.content,
+        '状态：凭证已就绪，今日待签到\n提示：点击右上角按钮立即执行'
+    );
 
     const buttonTrigger = await runSignIn({
         argument: 'mode=panel&account_count=1&notify_mode=all',
         input: { purpose: 'panel', panelName: 'quark_panel' },
         trigger: 'button',
+        now: new Date(2026, 11, 5, 15, 43, 2),
         store,
         httpHandler: (method, opts, cb) => {
             if (method === 'GET') {
@@ -639,10 +646,24 @@ test('quark_signin：Panel 自动刷新只读本地状态（零请求），按�
     assert.equal(buttonTrigger.doneCount, 1);
     assert.equal(buttonTrigger.requests.length, 2);
     assert.equal(buttonTrigger.notifications.length, 0);
+    assert.equal(buttonTrigger.donePayload.title, '夸克网盘 · 已签到');
     assert.equal(buttonTrigger.donePayload.icon, 'icloud.fill');
     assert.equal(buttonTrigger.donePayload['icon-color'], '#34C759');
-    assert.match(buttonTrigger.donePayload.content, /新增 \+64\.00 MB/);
+    assert.equal(
+        buttonTrigger.donePayload.content,
+        '签到：今日 +64.00 MB · 连签 1/7\n容量：1.00 GB · 累计 +0.00 B\n时间：12-05 15:43 · 普通'
+    );
     assert.ok(store.QUARK_LastRun);
+
+    // 自动刷新与按钮点击后产出完全一致的排版
+    const afterRefresh = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'quark_panel' },
+        now: new Date(2026, 11, 5, 16, 0, 0),
+        store
+    });
+    assert.equal(afterRefresh.donePayload.title, buttonTrigger.donePayload.title);
+    assert.equal(afterRefresh.donePayload.content, buttonTrigger.donePayload.content);
 });
 
 // ============= 4. 漏跑自动补跑与网络异常处理测试 =============
@@ -694,9 +715,11 @@ test('quark_signin catchup：未到定时点跳过、过定时点正常补跑并
     const panelRes = await runSignIn({
         argument: 'mode=panel&account_count=1&notify_mode=all',
         input: { purpose: 'panel', panelName: 'quark_panel' },
+        now: new Date(2026, 11, 5, 11, 0, 0),
         store
     });
-    assert.match(panelRes.donePayload.content, /上次执行: 2026-12-05 10:15:00 \[补跑\] \(\+16\.00 MB\)/);
+    assert.equal(panelRes.donePayload.title, '夸克网盘 · 已签到');
+    assert.match(panelRes.donePayload.content, /时间：12-05 10:15 \[补跑\] · 普通/);
 });
 
 test('quark_signin catchup：周几匹配、今日已跑跳过（含失败/旧格式）、断网跳过与并发锁', async () => {
@@ -791,4 +814,130 @@ test('quark_signin：网络异常与 HTTP 500 不挂起，正确标记失败并�
     assert.equal(res.notifications.length, 1);
     assert.match(res.notifications[0].body, /获取成长信息失败: 请求异常 - Request timeout/);
     assert.match(res.notifications[0].body, /获取成长信息失败: HTTP 500/);
+});
+
+function calcDisplayWidth(line) {
+    let w = 0;
+    for (let i = 0; i < line.length; i++) {
+        const code = line.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < line.length) {
+            w += 2;
+            i++;
+        } else {
+            w += code > 0x7f ? 2 : 1;
+        }
+    }
+    return w;
+}
+
+test('panel：夸克各状态排版单行宽度均 <= 33 半角单位，并支持昨日回退待签到与旧版兼容', async () => {
+    const assertLinesFit = (payload) => {
+        for (const line of payload.content.split('\n')) {
+            assert.ok(
+                calcDisplayWidth(line) <= 33,
+                `单行过长(${calcDisplayWidth(line)} > 33): "${line}"`
+            );
+        }
+    };
+
+    // 1. 未配置与凭证格式错误
+    const missingRes = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'quark_panel' },
+        store: {}
+    });
+    assert.equal(missingRes.donePayload.title, '夸克网盘 · 未配置');
+    assert.equal(missingRes.donePayload['icon-color'], '#FF9500');
+    assertLinesFit(missingRes.donePayload);
+
+    const invalidRes = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'quark_panel' },
+        store: { QUARK_Creds_1: 'kps=only_kps' }
+    });
+    assert.equal(invalidRes.donePayload.title, '夸克网盘 · 异常');
+    assert.equal(invalidRes.donePayload['icon-color'], '#FF3B30');
+    assertLinesFit(invalidRes.donePayload);
+
+    // 2. 88VIP + 补跑最长单行组合
+    const creds = JSON.stringify({ kps: 'kps_width_123456', sign: 's', vcode: 'v' });
+    const vipStore = { QUARK_Creds_1: creds };
+    await runSignIn({
+        argument: 'mode=catchup&cron=0 9 * * *&account_count=1&notify_mode=all',
+        event: { name: 'engine-started' },
+        now: new Date(2026, 11, 5, 10, 15, 0),
+        store: vipStore,
+        httpHandler: (method, opts, cb) => {
+            if (method === 'GET') {
+                cb(null, { status: 200 }, JSON.stringify({
+                    data: {
+                        '88VIP': true,
+                        total_capacity: 6.02 * 1024 * 1024 * 1024 * 1024,
+                        cap_composition: { sign_reward: 19.9 * 1024 * 1024 * 1024 },
+                        cap_sign: { sign_daily: false, sign_progress: 3, sign_target: 7 }
+                    }
+                }));
+            } else {
+                cb(null, { status: 200 }, JSON.stringify({
+                    data: { sign_daily_reward: 20 * 1024 * 1024 }
+                }));
+            }
+        }
+    });
+
+    const vipPanel = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'quark_panel' },
+        now: new Date(2026, 11, 5, 12, 0, 0),
+        store: vipStore
+    });
+    assert.equal(vipPanel.donePayload.title, '夸克网盘 · 已签到');
+    assert.match(vipPanel.donePayload.content, /时间：12-05 10:15 \[补跑\] · 88VIP/);
+    assertLinesFit(vipPanel.donePayload);
+
+    // 3. 昨日 LastRun：只读刷新标题回退为 待签到（蓝色）
+    const nextDayPanel = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'quark_panel' },
+        now: new Date(2026, 11, 6, 8, 30, 0),
+        store: vipStore
+    });
+    assert.equal(nextDayPanel.donePayload.title, '夸克网盘 · 待签到');
+    assert.equal(nextDayPanel.donePayload['icon-color'], '#2B7BFF');
+    assertLinesFit(nextDayPanel.donePayload);
+
+    // 4. 运行报错状态（长错误信息截断不超宽）
+    const errStore = { QUARK_Creds_1: creds };
+    const errPanel = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'quark_panel' },
+        trigger: 'button',
+        now: new Date(2026, 11, 6, 9, 0, 0),
+        store: errStore,
+        httpHandler: (method, opts, cb) => {
+            cb('超长的网络连接超时异常信息用于测试宽度截断是否准确生效', null, '');
+        }
+    });
+    assert.equal(errPanel.donePayload.title, '夸克网盘 · 异常');
+    assert.equal(errPanel.donePayload['icon-color'], '#FF3B30');
+    assertLinesFit(errPanel.donePayload);
+
+    // 5. 旧版不含 accounts 字段的 LastRun 平滑兼容
+    const legacyPanel = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'quark_panel' },
+        now: new Date(2026, 11, 6, 10, 0, 0),
+        store: {
+            QUARK_Creds_1: creds,
+            QUARK_LastRun: JSON.stringify({
+                date: '2026-12-06',
+                time: '2026-12-06 09:00:01',
+                gainedBytes: 20 * 1024 * 1024,
+                hasError: false,
+                results: ['账号1(88VIP): 签到成功 +20.00 MB (3/7) | 总容量 6.02 TB']
+            })
+        }
+    });
+    assert.equal(legacyPanel.donePayload.title, '夸克网盘 · 已签到');
+    assertLinesFit(legacyPanel.donePayload);
 });

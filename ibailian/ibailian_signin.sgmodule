@@ -6,7 +6,7 @@
 #!arguments-desc=cron: 定时签到 Cron（默认 0 9 * * *，勿含逗号）；account_count: 账号数（默认 1）；capture_slot: 抓包写入槽位（默认 1，多账号切换为 2/3 再打开 App 积分页）；notify_mode: 通知策略（all=始终 / smart=仅异常或得积分 / error=仅异常 / off=静默）
 
 [Panel]
-ibailian_panel = script-name=ibailian_panel, title="i百联每日签到", content="点击立即执行签到与积分任务", icon=gift.fill, icon-color=#FF6B35, update-interval=3600
+ibailian_panel = script-name=ibailian_panel, title="i百联 · 待签到", content="点击右上角刷新执行签到", icon=gift.fill, icon-color=#FF6B35, update-interval=3600
 
 [Script]
 # Token 自动抓取（打开 App 积分页时触发，拦截 h5_gateway 请求提取凭证写入对应槽位）

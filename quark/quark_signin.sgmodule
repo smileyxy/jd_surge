@@ -10,7 +10,7 @@
 AND,((DOMAIN,drive-m.quark.cn),(PROTOCOL,UDP),(DEST-PORT,443)),REJECT-NO-DROP
 
 [Panel]
-quark_panel = script-name=quark_panel, title="夸克网盘每日签到", content="点击立即执行网盘签到", icon=icloud.fill, icon-color=#2B7BFF, update-interval=3600
+quark_panel = script-name=quark_panel, title="夸克网盘 · 待签到", content="点击右上角刷新执行签到", icon=icloud.fill, icon-color=#2B7BFF, update-interval=3600
 
 [Script]
 # 凭证自动抓取（打开夸克网盘时触发，提取 URL 参数或请求头中的 kps / sign / vcode）

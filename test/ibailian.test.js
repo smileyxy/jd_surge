@@ -430,9 +430,8 @@ test('signin：明文 JSON 签到 + 仅执行未完成任务 + timeout 为 8 秒
     assert.equal(res.doneCount, 1);
     assert.equal(res.requests.length, 3);
     assert.equal(res.notifications.length, 1);
-    assert.equal(res.notifications[0].subtitle, '共 1 个账号，总计 +7 积分');
-    assert.match(res.notifications[0].body, /签到成功 \+5积分（连续7天）/);
-    assert.match(res.notifications[0].body, /任务：完成1个 失败0个 共\+2积分/);
+    assert.equal(res.notifications[0].subtitle, '本次共 +7 积分');
+    assert.equal(res.notifications[0].body, '签到：今日 +5 积分 · 连续 7 天\n任务：完成 1 个 · 共 +2 积分');
     assert.ok(res.logs.some((line) => line.includes('逛逛好物') && line.includes('完成 +2积分')));
     assert.equal(res.logs.join('\n').includes(creds1.membertoken), false, '日志不应打印明文 token');
 
@@ -440,6 +439,7 @@ test('signin：明文 JSON 签到 + 仅执行未完成任务 + timeout 为 8 秒
     assert.equal(lastRun.totalPoints, 7);
     assert.equal(lastRun.hasError, false);
     assert.equal(lastRun.accountCount, 1);
+    assert.equal(lastRun.accounts.length, 1);
 });
 
 test('signin：纯 JSC 下 Base64 中文响应解码（覆盖无 =、1 个 =、2 个 = 补位）', async () => {
@@ -479,7 +479,7 @@ test('signin：纯 JSC 下 Base64 中文响应解码（覆盖无 =、1 个 =、2
     });
 
     assert.equal(res.doneCount, 1);
-    assert.equal(res.notifications[0].subtitle, '共 1 个账号，总计 +5 积分');
+    assert.equal(res.notifications[0].subtitle, '本次共 +5 积分');
     assert.ok(res.logs.some((line) => line.includes('中文任务名称测试')));
 });
 
@@ -511,9 +511,10 @@ test('signin：多账号包含异常槽位时隔离互不影响并标记 hasErro
     const lastRun = JSON.parse(res.store.IBL_LastRun);
     assert.equal(lastRun.hasError, true);
     assert.equal(lastRun.totalPoints, 0);
-    assert.match(res.notifications[0].body, /账号1\(0积分\): 今日已签到/);
-    assert.match(res.notifications[0].body, /账号2: 凭证格式错误/);
-    assert.match(res.notifications[0].body, /账号3: 未配置凭证/);
+    assert.equal(res.notifications[0].subtitle, '共 3 个账号 · 总计 +0 积分');
+    assert.match(res.notifications[0].body, /账号1：今日已签到 · 任务：已完成 0\/0（无待做任务）/);
+    assert.match(res.notifications[0].body, /账号2：❌ 凭证格式错误/);
+    assert.match(res.notifications[0].body, /账号3：⚠️ 未配置凭证/);
 });
 
 test('signin：4 种 notify_mode 在无新积分 / 得积分 / 有报错场景下行为准确', async () => {
@@ -602,16 +603,19 @@ test('signin：Panel 自动刷新只读本地状态（零请求），点击按�
     assert.equal(autoRefresh.doneCount, 1);
     assert.equal(autoRefresh.requests.length, 0, '自动刷新禁止发起网络请求');
     assert.equal(autoRefresh.notifications.length, 0);
-    assert.equal(autoRefresh.donePayload.title, 'i百联每日签到');
+    assert.equal(autoRefresh.donePayload.title, 'i百联 · 待签到');
     assert.equal(autoRefresh.donePayload.icon, 'gift.fill');
     assert.equal(autoRefresh.donePayload['icon-color'], '#FF6B35');
-    assert.match(autoRefresh.donePayload.content, /账号1: ✅ 就绪/);
-    assert.match(autoRefresh.donePayload.content, /上次执行: 暂无记录/);
+    assert.equal(
+        autoRefresh.donePayload.content,
+        '状态：凭证已就绪，今日待签到\n提示：点击右上角按钮立即执行'
+    );
 
     const buttonTrigger = await runSignIn({
         argument: 'mode=panel&account_count=1&notify_mode=all',
         input: { purpose: 'panel', panelName: 'ibailian_panel' },
         trigger: 'button',
+        now: new Date(2026, 11, 5, 9, 30, 0),
         store,
         postHandler: (opts, cb) => {
             if (opts.url.endsWith('/signIn/submitSignInv2.htm')) {
@@ -630,10 +634,24 @@ test('signin：Panel 自动刷新只读本地状态（零请求），点击按�
     assert.equal(buttonTrigger.doneCount, 1);
     assert.equal(buttonTrigger.requests.length, 2);
     assert.equal(buttonTrigger.notifications.length, 0, '手动点击面板不重复弹系统通知');
+    assert.equal(buttonTrigger.donePayload.title, 'i百联 · 已签到');
     assert.equal(buttonTrigger.donePayload.icon, 'gift.fill');
     assert.equal(buttonTrigger.donePayload['icon-color'], '#34C759');
-    assert.match(buttonTrigger.donePayload.content, /总计 \+4 积分/);
+    assert.equal(
+        buttonTrigger.donePayload.content,
+        '签到：今日 +4 积分 · 连续 4 天\n任务：已完成 0/0（无待做）\n时间：12-05 09:30 · 共 +4 分'
+    );
     assert.ok(store.IBL_LastRun, '按钮触发后应更新 IBL_LastRun');
+
+    // 自动只读刷新与按钮触发后应产出完全一致的三行排版
+    const afterRefresh = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        now: new Date(2026, 11, 5, 10, 0, 0),
+        store
+    });
+    assert.equal(afterRefresh.donePayload.title, buttonTrigger.donePayload.title);
+    assert.equal(afterRefresh.donePayload.content, buttonTrigger.donePayload.content);
 });
 
 test('signin：网络异常与 HTTP 500 不挂起，正确标记失败并调用 $done()', async () => {
@@ -653,8 +671,10 @@ test('signin：网络异常与 HTTP 500 不挂起，正确标记失败并调用 
     const lastRun = JSON.parse(res.store.IBL_LastRun);
     assert.equal(lastRun.hasError, true);
     assert.equal(res.notifications.length, 1);
-    assert.match(res.notifications[0].body, /签到失败: 请求异常 - Request timeout/);
-    assert.match(res.notifications[0].body, /获取任务列表失败：HTTP 500/);
+    assert.equal(res.notifications[0].subtitle, '执行存在异常');
+    assert.match(res.notifications[0].body, /签到：❌ 请求异常 - Request/);
+    assert.match(res.notifications[0].body, /任务：❌ HTTP 500/);
+    assert.match(lastRun.results[0], /Request timeout/);
 });
 
 // ============= 4. 漏跑自动补跑测试 =============
@@ -702,7 +722,7 @@ test('catchup：超过定时点且今日未执行（空记录与昨日记录）�
     assert.equal(freshRes.requests.length, 2);
     assert.equal(freshRes.notifications.length, 1);
     assert.equal(freshRes.notifications[0].title, 'i百联签到+任务（补跑）');
-    assert.equal(freshRes.notifications[0].subtitle, '共 1 个账号，总计 +3 积分');
+    assert.equal(freshRes.notifications[0].subtitle, '本次共 +3 积分');
     assert.equal(freshRes.store.IBL_RunLock, '');
 
     const lastRunA = JSON.parse(freshRes.store.IBL_LastRun);
@@ -896,9 +916,142 @@ test('catchup：遵守 notify_mode=smart 且 Panel 只读刷新显示 [补跑] �
     const panelRes = await runSignIn({
         argument: 'mode=panel&account_count=1&notify_mode=smart',
         input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        now: new Date(2026, 11, 1, 13, 0, 0),
         store
     });
     assert.equal(panelRes.doneCount, 1);
     assert.equal(panelRes.requests.length, 0);
-    assert.match(panelRes.donePayload.content, /上次执行: 2026-12-01 12:00:00 \[补跑\] \(\+0 积分\)/);
+    assert.equal(panelRes.donePayload.title, 'i百联 · 已签到');
+    assert.match(panelRes.donePayload.content, /时间：12-01 12:00 · 补跑/);
+});
+
+function calcDisplayWidth(line) {
+    let w = 0;
+    for (let i = 0; i < line.length; i++) {
+        const code = line.charCodeAt(i);
+        if (code >= 0xd800 && code <= 0xdbff && i + 1 < line.length) {
+            w += 2;
+            i++;
+        } else {
+            w += code > 0x7f ? 2 : 1;
+        }
+    }
+    return w;
+}
+
+test('panel：i百联各状态排版单行宽度均 <= 33 半角单位，并支持昨日回退待签到与旧版兼容', async () => {
+    const assertLinesFit = (payload) => {
+        for (const line of payload.content.split('\n')) {
+            assert.ok(
+                calcDisplayWidth(line) <= 33,
+                `单行过长(${calcDisplayWidth(line)} > 33): "${line}"`
+            );
+        }
+    };
+
+    // 1. 未配置与凭证格式错误
+    const missingRes = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        store: {}
+    });
+    assert.equal(missingRes.donePayload.title, 'i百联 · 未配置');
+    assert.equal(missingRes.donePayload['icon-color'], '#FF9500');
+    assertLinesFit(missingRes.donePayload);
+
+    const invalidRes = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        store: { IBL_Creds_1: '{bad json' }
+    });
+    assert.equal(invalidRes.donePayload.title, 'i百联 · 异常');
+    assert.equal(invalidRes.donePayload['icon-color'], '#FF3B30');
+    assertLinesFit(invalidRes.donePayload);
+
+    // 2. 今日有新任务完成 + 长报错截断
+    const creds = JSON.stringify({ membertoken: 'tok_width_12345678' });
+    const fullStore = { IBL_Creds_1: creds };
+    const richRun = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        trigger: 'button',
+        now: new Date(2026, 11, 5, 9, 5, 0),
+        store: fullStore,
+        postHandler: (opts, cb) => {
+            if (opts.url.endsWith('/signIn/submitSignInv2.htm')) {
+                cb(null, { status: 200 }, JSON.stringify({
+                    resCode: '00100000',
+                    obj: JSON.stringify({ signStatus: '0', signPoint: '5', keepDays: 12 })
+                }));
+            } else if (opts.url.endsWith('/signIn/getTaskListv2.htm')) {
+                cb(null, { status: 200 }, JSON.stringify({
+                    resCode: '00100000',
+                    obj: JSON.stringify({
+                        pointTaskList: [
+                            { taskCode: 'T1', taskId: 1, taskName: '任务1', buttonText: '去完成', pointValues: '2' },
+                            { taskCode: 'T2', taskId: 2, taskName: '任务2', buttonText: '去完成', pointValues: '2' }
+                        ]
+                    })
+                }));
+            } else {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: '{}' }));
+            }
+        }
+    });
+    assert.equal(richRun.donePayload.title, 'i百联 · 已签到');
+    assertLinesFit(richRun.donePayload);
+
+    // 3. 昨日 LastRun：只读刷新标题回退为 待签到（橙色）
+    const nextDayRes = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        now: new Date(2026, 11, 6, 8, 30, 0),
+        store: fullStore
+    });
+    assert.equal(nextDayRes.donePayload.title, 'i百联 · 待签到');
+    assert.equal(nextDayRes.donePayload['icon-color'], '#FF6B35');
+    assertLinesFit(nextDayRes.donePayload);
+
+    // 4. 旧版不含 accounts 字段的 LastRun 平滑兼容
+    const legacyRes = await runSignIn({
+        argument: 'mode=panel&account_count=1&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        now: new Date(2026, 11, 6, 10, 0, 0),
+        store: {
+            IBL_Creds_1: creds,
+            IBL_LastRun: JSON.stringify({
+                date: '2026-12-06',
+                time: '2026-12-06 09:00:01',
+                totalPoints: 2,
+                hasError: false,
+                results: ['账号1(2积分): 签到成功 +2积分（连续1天） | 任务：已完成 5/5（无待做任务）']
+            })
+        }
+    });
+    assert.equal(legacyRes.donePayload.title, 'i百联 · 已签到');
+    assertLinesFit(legacyRes.donePayload);
+
+    // 5. 多账号面板
+    const multiStore = {
+        IBL_Creds_1: creds,
+        IBL_Creds_2: JSON.stringify({ membertoken: 'tok_width_2_12345678' })
+    };
+    const multiRes = await runSignIn({
+        argument: 'mode=panel&account_count=2&notify_mode=all',
+        input: { purpose: 'panel', panelName: 'ibailian_panel' },
+        trigger: 'button',
+        now: new Date(2026, 11, 6, 10, 5, 0),
+        store: multiStore,
+        postHandler: (opts, cb) => {
+            if (opts.url.endsWith('/signIn/submitSignInv2.htm')) {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: JSON.stringify({ signStatus: '1' }) }));
+            } else {
+                cb(null, { status: 200 }, JSON.stringify({ resCode: '00100000', obj: JSON.stringify({ pointTaskList: [] }) }));
+            }
+        }
+    });
+    assert.equal(multiRes.donePayload.title, 'i百联 · 已签到');
+    assert.match(multiRes.donePayload.content, /账号1：已签到 · 任务 0\/0/);
+    assert.match(multiRes.donePayload.content, /账号2：已签到 · 任务 0\/0/);
+    assertLinesFit(multiRes.donePayload);
 });
